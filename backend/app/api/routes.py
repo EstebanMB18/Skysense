@@ -107,8 +107,14 @@ def register(data: RegistrationRequest, response: Response, background_tasks: Ba
     valid = (verify_password(data.invitation, invitation.code_hash) if invitation.code_hash else False) if invitation is not None else bool(settings.REGISTRATION_CODE and hmac.compare_digest(data.invitation.encode(), settings.REGISTRATION_CODE.encode()))
     if not valid:
         raise HTTPException(403,'Invitación inválida o registro cerrado')
-    if db.query(User).filter_by(email=data.email.lower()).first():
-        raise HTTPException(409,'No se pudo registrar la cuenta')
+    previous = db.query(User).filter_by(email=data.email.lower()).with_for_update().first()
+    if previous:
+        if previous.status != "DELETED":
+            raise HTTPException(409,'No se pudo registrar la cuenta')
+        # Legacy soft-deleted account: release the address only after a valid invitation.
+        old_id = previous.id
+        purge_user(db, previous)
+        db.add(Audit(user_id=None, action="PURGE_LEGACY_USER", resource=f"user:{old_id}", result="SUCCESS"))
     role=db.query(Role).filter_by(name='VIEWER').one()
     user=User(email=data.email.lower(),password_hash=hash_password(data.password),role_id=role.id,status='ACTIVE')
     db.add(user)
@@ -270,6 +276,15 @@ def change_invitation(data: InvitationChange, request: Request, response: Respon
     return {"enabled": bool(code), "code": code, "updated_at": now, "source": "database"}
 
 
+def purge_user(db: Session, target: User):
+    # Keep audit rows, including their original resource, while removing the FK.
+    db.query(Audit).filter(Audit.user_id == target.id).update(
+        {Audit.user_id: None}, synchronize_session=False)
+    db.query(UserMFA).filter(UserMFA.user_id == target.id).delete(synchronize_session=False)
+    db.delete(target)
+    db.flush()
+
+
 @router.delete("/users/{user_id}", status_code=204)
 def delete_user(user_id: int, request: Request, user=Depends(require_roles("ADMIN")), db: Session=Depends(get_db)):
     actor_id = user.id
@@ -277,12 +292,12 @@ def delete_user(user_id: int, request: Request, user=Depends(require_roles("ADMI
         raise HTTPException(403, "No puedes eliminar tu propia cuenta")
     admin_role = lock_user_administration(db, actor_id)
     target = db.query(User).filter_by(id=user_id).populate_existing().with_for_update().first()
-    if not target or target.status == "DELETED":
+    if not target:
         raise HTTPException(404, "Usuario no encontrado")
     if target.role_id == admin_role.id and target.status == "ACTIVE":
         if db.query(User).filter_by(role_id=admin_role.id, status="ACTIVE").count() <= 1:
             raise HTTPException(409, "No puedes eliminar al último administrador activo")
-    target.status = "DELETED"
+    purge_user(db, target)
     db.add(Audit(user_id=actor_id, action="DELETE_USER", resource=f"user:{user_id}", result="SUCCESS", ip=client_ip(request)))
     db.commit()
     return Response(status_code=204)
