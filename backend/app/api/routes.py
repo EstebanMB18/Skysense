@@ -204,11 +204,38 @@ def auth_me(user=Depends(current_user)):
 
 @router.get("/users")
 def list_users(user=Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
-    rows = db.query(User).order_by(User.email.asc()).all()
+    rows = db.query(User).filter(User.status != "DELETED").order_by(User.email.asc()).all()
     return [
         {"id": x.id, "email": x.email, "role": x.role.name, "status": x.status, "last_access": x.last_access}
         for x in rows
     ]
+
+
+def lock_user_administration(db: Session, actor_id: int):
+    # Serialize administrative changes and recheck permissions after locking.
+    admin_role = db.query(Role).filter_by(name="ADMIN").with_for_update().one()
+    actor = db.query(User).filter_by(id=actor_id).populate_existing().with_for_update().first()
+    if not actor or actor.status != "ACTIVE" or actor.role_id != admin_role.id:
+        raise HTTPException(403, "Permisos de administración no disponibles")
+    return admin_role
+
+
+@router.delete("/users/{user_id}", status_code=204)
+def delete_user(user_id: int, request: Request, user=Depends(require_roles("ADMIN")), db: Session=Depends(get_db)):
+    actor_id = user.id
+    if user_id == actor_id:
+        raise HTTPException(403, "No puedes eliminar tu propia cuenta")
+    admin_role = lock_user_administration(db, actor_id)
+    target = db.query(User).filter_by(id=user_id).populate_existing().with_for_update().first()
+    if not target or target.status == "DELETED":
+        raise HTTPException(404, "Usuario no encontrado")
+    if target.role_id == admin_role.id and target.status == "ACTIVE":
+        if db.query(User).filter_by(role_id=admin_role.id, status="ACTIVE").count() <= 1:
+            raise HTTPException(409, "No puedes eliminar al último administrador activo")
+    target.status = "DELETED"
+    db.add(Audit(user_id=actor_id, action="DELETE_USER", resource=f"user:{user_id}", result="SUCCESS", ip=client_ip(request)))
+    db.commit()
+    return Response(status_code=204)
 
 
 class RoleChange(BaseModel):
@@ -218,8 +245,9 @@ class RoleChange(BaseModel):
 def change_role(user_id: int, data: RoleChange, background_tasks: BackgroundTasks, user=Depends(require_roles("ADMIN")), db: Session=Depends(get_db)):
     if user_id == user.id:
         raise HTTPException(403, "No puedes cambiar tu propio rol")
-    target = db.query(User).filter_by(id=user_id).with_for_update().first()
-    if not target:
+    lock_user_administration(db, user.id)
+    target = db.query(User).filter_by(id=user_id).populate_existing().with_for_update().first()
+    if not target or target.status == "DELETED":
         raise HTTPException(404, "Usuario no encontrado")
     old = target.role.name
     if old == data.role:
