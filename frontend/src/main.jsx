@@ -157,7 +157,7 @@ function App(){
       {page==='Históricos'&&<HistoryPage history={history} station={selected}/>} 
       {page==='Alertas'&&<AlertsPage alerts={alerts} role={me.role} onClose={async id=>{await request(`/alerts/${id}`,{method:'PATCH'});refreshAll(selected)}}/>}
       {page==='Health'&&<HealthPage health={health} systemHealth={systemHealth} station={selected}/>} 
-      {page==='Administración'&&me.role==='ADMIN'&&<AdminPage users={users} me={me} onRole={async(id,role)=>{await request(`/users/${id}/role`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({role})});setUsers(await request("/users"));}} onDelete={async(id)=>{await request(`/users/${id}`,{method:"DELETE"});setUsers(old=>old.filter(u=>u.id!==id));}}/>} 
+      {page==='Administración'&&me.role==='ADMIN'&&<AdminPage users={users} me={me} request={request} onRole={async(id,role)=>{await request(`/users/${id}/role`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({role})});setUsers(await request("/users"));}} onDelete={async(id)=>{await request(`/users/${id}`,{method:"DELETE"});setUsers(old=>old.filter(u=>u.id!==id));}}/>} 
     </main>
   </div>
 }
@@ -221,7 +221,26 @@ function HistoryPage({history,station}){const chart=[...history].map(x=>({...x,l
 function AlertsPage({alerts,role,onClose}){return <Page title="Alertas" subtitle="Seguimiento de condiciones fuera de umbral"><div className="panel dataTable"><table><thead><tr><th>Estación</th><th>Regla</th><th>Severidad</th><th>Valor</th><th>Inicio</th><th>Estado</th><th></th></tr></thead><tbody>{alerts.map(a=><tr key={a.id}><td><b>{a.station}</b></td><td>{a.rule}</td><td><span className={`severity ${a.severity?.toLowerCase()}`}>{a.severity}</span></td><td>{a.value}</td><td>{formatDate(a.started_at)}</td><td>{a.status}</td><td>{a.status==='ACTIVE'&&['ADMIN','OPERATOR'].includes(role)&&<button className="smallBtn" onClick={()=>onClose(a.id)}>Cerrar</button>}</td></tr>)}</tbody></table>{!alerts.length&&<Empty text="No hay alertas"/>}</div></Page>}
 function HealthPage({health,systemHealth,station}){return <Page title="Health" subtitle={`Estado técnico de ${station}`}><section className="kpis"><Kpi icon={Server} tone="green" title="API" value={systemHealth?.status==='ok'?'Operativa':'Sin respuesta'} note="health check"/><Kpi icon={Database} tone="blue" title="Firmware" value={health?.firmware||'-'} note="versión del SkyNode"/><Kpi icon={Activity} tone="cyan" title="Batería" value={health?.battery_pct!=null?`${health.battery_pct}%`:'-'} note="último reporte"/><Kpi icon={Radio} tone="purple" title="RSSI" value={health?.rssi_dbm!=null?`${health.rssi_dbm} dBm`:'-'} note="nivel de señal"/></section><div className="panel healthDetail"><h3>Detalle de salud</h3><div className="healthCards"><HealthDetail icon={Clock3} title="Uptime" value={health?.uptime_s!=null?formatDuration(health.uptime_s):'Sin dato'}/><HealthDetail icon={Activity} title="Memoria" value={health?.memory_pct!=null?`${health.memory_pct}%`:'Sin dato'}/><HealthDetail icon={RefreshCw} title="Reinicios" value={health?.reboots??'Sin dato'}/><HealthDetail icon={Clock3} title="Último health" value={health?.timestamp_utc?formatDate(health.timestamp_utc):'Sin dato'}/></div></div></Page>}
 function HealthDetail({icon:Icon,title,value}){return <div><Icon/><span>{title}</span><b>{value}</b></div>}
-function AdminPage({users,me,onRole,onDelete}) {
+function InvitationPanel({request}) {
+  const [status,setStatus]=useState(null), [manual,setManual]=useState(''), [issued,setIssued]=useState(''), [busy,setBusy]=useState(false), [notice,setNotice]=useState('');
+  useEffect(()=>{let live=true;request('/admin/invitation').then(x=>{if(live)setStatus(x)}).catch(e=>{if(live)setNotice(e.message)});return()=>{live=false}},[]);
+  async function rotate(mode){
+    if(busy)return;
+    if(mode==='manual'&&(manual.length<16||manual.length>128||/\s/.test(manual))){setNotice('Usa entre 16 y 128 caracteres sin espacios.');return;}
+    if(!window.confirm(mode==='closed'?'¿Cerrar el registro de nuevas cuentas?':'¿Cambiar el código? El código anterior dejará de funcionar.'))return;
+    setBusy(true);setNotice('');setIssued('');
+    try{const result=await request('/admin/invitation',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,...(mode==='manual'?{code:manual}:{})})});setStatus(result);setIssued(result.code||'');setManual('');setNotice(result.enabled?'Código actualizado. Guárdalo antes de salir.':'Registro cerrado.');}catch(e){setNotice(e.message)}finally{setBusy(false)}
+  }
+  async function copy(){try{await navigator.clipboard.writeText(issued);setNotice('Código copiado. Compártelo únicamente con personas autorizadas.')}catch{setNotice('No se pudo copiar automáticamente; selecciona el código y cópialo.')}}
+  return <section className="panel invitationPanel"><div className="panelHeading"><div><h3><ShieldCheck size={20}/> Código de invitación</h3><span>Controla quién puede registrar una nueva cuenta.</span></div><span className={'adminState '+(status?.enabled?'isActive':'')}>{status===null?'Sin verificar':status.enabled?'Registro abierto':'Registro cerrado'}</span></div>
+    <p>Al cambiar el código, el anterior deja de funcionar. Las cuentas existentes conservan su acceso.</p>
+    <label className="invitationLabel">Código personalizado<input type="password" autoComplete="new-password" value={manual} onChange={e=>setManual(e.target.value)} minLength={16} maxLength={128} placeholder="Mínimo 16 caracteres" disabled={busy}/></label>
+    <div className="invitationActions"><button type="button" className="smallBtn" disabled={busy||!status||!manual} onClick={()=>rotate('manual')}>Guardar código</button><button type="button" className="smallBtn" disabled={busy||!status} onClick={()=>rotate('random')}>Generar aleatorio</button><button type="button" className="adminDeleteBtn" disabled={busy||!status||!status.enabled} onClick={()=>rotate('closed')}>Cerrar registro</button></div>
+    {issued&&<div className="invitationResult"><b>Nuevo código (solo se muestra ahora)</b><input aria-label="Nuevo código de invitación" readOnly value={issued}/><button type="button" className="smallBtn" onClick={copy}>Copiar código</button><button type="button" className="smallBtn" onClick={()=>setIssued('')}>Ocultar</button></div>}
+    {status?.updated_at&&<small>Último cambio: {formatDate(status.updated_at)}</small>}{notice&&<p role="status" className="adminNotice">{notice}</p>}
+  </section>
+}
+function AdminPage({users,me,onRole,onDelete,request}) {
   const [busy,setBusy]=useState(null); const [notice,setNotice]=useState("");
   async function change(u,role){
     if(role===u.role||!window.confirm(`¿Cambiar el rol de ${u.email} a ${ROLE_LABELS[role]}?`))return;
@@ -232,6 +251,7 @@ function AdminPage({users,me,onRole,onDelete}) {
     setBusy(u.id);setNotice("");try{await onDelete(u.id);setNotice("Usuario eliminado.")}catch(e){setNotice(e.message)}finally{setBusy(null)}
   }
   return <Page title="Administración" subtitle="Usuarios y roles de acceso">
+    <InvitationPanel request={request}/>
     <div className="adminCards adminModern"><div className="panel"><div className="panelHeading"><div><h3><Users size={20}/> Usuarios registrados</h3><span>Gestiona los permisos de acceso</span></div></div>
       {notice&&<p role="status" className="adminNotice">{notice}</p>}
       <div className="userGrid">{users.map(u=><div className="adminUser" key={u.id}>
