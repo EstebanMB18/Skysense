@@ -1,4 +1,4 @@
-import json, hmac
+import json, hmac, secrets
 from datetime import datetime, timezone
 
 from fastapi import BackgroundTasks, APIRouter, Depends, HTTPException, Request, Response, Cookie
@@ -17,6 +17,7 @@ from app.core.security import (
 )
 from app.db.base import get_db
 from app.models.entities import Alert, Audit, Event, Health, Station, Telemetry, User, Role, UserMFA
+from app.models.invitation import RegistrationInvitation
 from app.schemas.api import EventIn, HealthIn, LoginRequest, OTPRequest, OTPVerify, TelemetryIn, TokenResponse
 from app.schemas.api import RegistrationRequest, MFAVerify
 from app.core.security import hash_password
@@ -99,7 +100,12 @@ def login(data: LoginRequest, response: Response, request: Request, db: Session 
 @router.post('/auth/register')
 def register(data: RegistrationRequest, response: Response, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     mfa.limit('registration:'+data.email.lower(), 5)
-    if not settings.REGISTRATION_CODE or not hmac.compare_digest(data.invitation.encode(),settings.REGISTRATION_CODE.encode()):
+    # Same transaction lock as invitation rotation. A successful rotation
+    # invalidates the old code for all subsequent registrations.
+    db.query(Role).filter_by(name="ADMIN").with_for_update().one()
+    invitation = db.get(RegistrationInvitation, 1)
+    valid = (verify_password(data.invitation, invitation.code_hash) if invitation.code_hash else False) if invitation is not None else bool(settings.REGISTRATION_CODE and hmac.compare_digest(data.invitation.encode(), settings.REGISTRATION_CODE.encode()))
+    if not valid:
         raise HTTPException(403,'Invitación inválida o registro cerrado')
     if db.query(User).filter_by(email=data.email.lower()).first():
         raise HTTPException(409,'No se pudo registrar la cuenta')
@@ -220,6 +226,50 @@ def lock_user_administration(db: Session, actor_id: int):
     return admin_role
 
 
+class InvitationChange(BaseModel):
+    mode: Literal["manual", "random", "closed"]
+    code: str | None = None
+
+
+@router.get("/admin/invitation")
+def invitation_status(response: Response, user=Depends(require_roles("ADMIN")), db: Session=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    row = db.get(RegistrationInvitation, 1)
+    return {"enabled": bool(row.code_hash) if row is not None else bool(settings.REGISTRATION_CODE),
+            "updated_at": row.updated_at if row is not None else None,
+            "source": "database" if row is not None else "environment"}
+
+
+@router.post("/admin/invitation")
+def change_invitation(data: InvitationChange, request: Request, response: Response,
+                      user=Depends(require_roles("ADMIN")), db: Session=Depends(get_db)):
+    actor_id = user.id
+    lock_user_administration(db, actor_id)
+    if data.mode == "manual":
+        code = data.code or ""
+        if not 16 <= len(code) <= 128 or any(c.isspace() for c in code):
+            raise HTTPException(400, "Usa entre 16 y 128 caracteres sin espacios")
+    elif data.mode == "random":
+        code = secrets.token_urlsafe(32)
+    else:
+        code = None
+    row = db.get(RegistrationInvitation, 1)
+    if code and ((row is not None and row.code_hash and verify_password(code, row.code_hash)) or
+                 (row is None and settings.REGISTRATION_CODE and hmac.compare_digest(code.encode(), settings.REGISTRATION_CODE.encode()))):
+        raise HTTPException(409, "Elige un código diferente al actual")
+    now = datetime.now(timezone.utc)
+    if row is None:
+        row = RegistrationInvitation(id=1, updated_at=now)
+        db.add(row)
+    row.code_hash = hash_password(code) if code else None
+    row.updated_at = now
+    db.add(Audit(user_id=actor_id, action="CLOSE_REGISTRATION" if not code else "ROTATE_INVITATION",
+                 resource="registration_invitation", result="SUCCESS", ip=client_ip(request)))
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"enabled": bool(code), "code": code, "updated_at": now, "source": "database"}
+
+
 @router.delete("/users/{user_id}", status_code=204)
 def delete_user(user_id: int, request: Request, user=Depends(require_roles("ADMIN")), db: Session=Depends(get_db)):
     actor_id = user.id
@@ -245,13 +295,16 @@ class RoleChange(BaseModel):
 def change_role(user_id: int, data: RoleChange, background_tasks: BackgroundTasks, user=Depends(require_roles("ADMIN")), db: Session=Depends(get_db)):
     if user_id == user.id:
         raise HTTPException(403, "No puedes cambiar tu propio rol")
-    lock_user_administration(db, user.id)
+    admin_role = lock_user_administration(db, user.id)
     target = db.query(User).filter_by(id=user_id).populate_existing().with_for_update().first()
     if not target or target.status == "DELETED":
         raise HTTPException(404, "Usuario no encontrado")
     old = target.role.name
     if old == data.role:
         return {"id":target.id,"role":old}
+    if target.role_id == admin_role.id and target.status == "ACTIVE" and data.role != "ADMIN":
+        if db.query(User).filter_by(role_id=admin_role.id, status="ACTIVE").count() <= 1:
+            raise HTTPException(409, "No puedes cambiar el rol del último administrador activo")
     role = db.query(Role).filter_by(name=data.role).one()
     target.role_id = role.id
     db.add(Audit(user_id=user.id,action="CHANGE_ROLE",resource=f"user:{target.id}",result="SUCCESS"))
