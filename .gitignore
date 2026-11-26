@@ -19,3 +19,12 @@ skysense.db
 
 .DS_Store
 Thumbs.db
+**/skynode.env
+
+# Credenciales y certificados
+*.pem
+*.key
+*.p12
+*.pfx
+
+!.env.production.example

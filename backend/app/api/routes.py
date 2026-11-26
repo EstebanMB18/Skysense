@@ -1,6 +1,7 @@
+import json, hmac
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Cookie
+from fastapi import BackgroundTasks, APIRouter, Depends, HTTPException, Request, Response, Cookie
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -15,10 +16,16 @@ from app.core.security import (
     verify_password,
 )
 from app.db.base import get_db
-from app.models.entities import Alert, Audit, Event, Health, Station, Telemetry, User
+from app.models.entities import Alert, Audit, Event, Health, Station, Telemetry, User, Role, UserMFA
 from app.schemas.api import EventIn, HealthIn, LoginRequest, OTPRequest, OTPVerify, TelemetryIn, TokenResponse
+from app.schemas.api import RegistrationRequest, MFAVerify
+from app.core.security import hash_password
+from app.services import mfa
+from app.services.redis_store import get_value, delete
 from app.services.alerts import evaluate_rules
-from app.services.email import send_otp
+from app.services.email import send_otp, send_notification
+from pydantic import BaseModel
+from typing import Literal
 from app.services.otp import save_otp, verify_otp
 from app.services.redis_store import ping as redis_ping
 from app.services.tokens import refresh_is_active, remember_refresh, revoke_refresh
@@ -79,17 +86,64 @@ def system_health(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/auth/login", response_model=TokenResponse)
+@router.post("/auth/login")
 def login(data: LoginRequest, response: Response, request: Request, db: Session = Depends(get_db)):
+    mfa.limit('login:'+data.email.lower(), 12)
     user = db.query(User).filter(User.email == data.email.lower()).first()
     if not user or user.status != "ACTIVE" or not verify_password(data.password, user.password_hash):
-        if user:
-            audit(db, user.id, "LOGIN", "auth", "DENIED", client_ip(request))
-        raise HTTPException(401, "Invalid credentials")
-    user.last_access = datetime.now(timezone.utc)
+        raise HTTPException(401, "Credenciales incorrectas")
+    response.headers['Cache-Control']='no-store'
+    return mfa.challenge(user, db.get(UserMFA,user.id) is not None)
+
+
+@router.post('/auth/register')
+def register(data: RegistrationRequest, response: Response, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    mfa.limit('registration:'+data.email.lower(), 5)
+    if not settings.REGISTRATION_CODE or not hmac.compare_digest(data.invitation.encode(),settings.REGISTRATION_CODE.encode()):
+        raise HTTPException(403,'Invitación inválida o registro cerrado')
+    if db.query(User).filter_by(email=data.email.lower()).first():
+        raise HTTPException(409,'No se pudo registrar la cuenta')
+    role=db.query(Role).filter_by(name='VIEWER').one()
+    user=User(email=data.email.lower(),password_hash=hash_password(data.password),role_id=role.id,status='ACTIVE')
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback(); raise HTTPException(409,'No se pudo registrar la cuenta')
+    response.headers['Cache-Control']='no-store'
+    background_tasks.add_task(send_notification,user.email,'Bienvenido a SkySense','Tu cuenta ha sido creada con el rol Consulta. Completa la configuración MFA con tu autenticador para ingresar. Si no solicitaste esta cuenta, contacta al administrador.')
+    return mfa.challenge(user,False)
+
+
+@router.post('/auth/mfa/verify',response_model=TokenResponse)
+def verify_mfa(data: MFAVerify,response: Response,request: Request,db: Session=Depends(get_db)):
+    raw=get_value('mfa:challenge:'+data.challenge)
+    if not raw:
+        raise HTTPException(401,'Sesión de verificación vencida. Ingresa nuevamente.')
+    challenge=json.loads(raw)
+    mfa.limit('verify:'+str(challenge['uid']),5)
+    user=db.query(User).filter_by(id=challenge['uid']).with_for_update().first()
+    if not user or user.status!='ACTIVE':
+        raise HTTPException(401,'Cuenta no disponible')
+    existing=db.get(UserMFA,user.id)
+    if existing and challenge['secret']:
+        raise HTTPException(401,'Configuración ya realizada. Ingresa nuevamente.')
+    encrypted=existing.secret if existing else challenge['secret']
+    if not encrypted:
+        raise HTTPException(401,'Configuración no disponible')
+    step=mfa.valid_step(mfa.decrypt(encrypted),data.code,existing.last_step if existing else -1)
+    if step is None:
+        raise HTTPException(401,'Código incorrecto o ya utilizado')
+    if existing:
+        existing.last_step=step
+    else:
+        db.add(UserMFA(user_id=user.id,secret=encrypted,last_step=step))
+    user.last_access=datetime.now(timezone.utc)
     db.commit()
-    set_refresh_cookie(response, user)
-    audit(db, user.id, "LOGIN", "auth", "SUCCESS", client_ip(request))
+    delete('mfa:challenge:'+data.challenge)
+    set_refresh_cookie(response,user)
+    audit(db,user.id,'LOGIN_MFA','auth','SUCCESS',client_ip(request))
+    response.headers['Cache-Control']='no-store'
     return token_response(user)
 
 
@@ -157,33 +211,31 @@ def list_users(user=Depends(require_roles("ADMIN")), db: Session = Depends(get_d
     ]
 
 
-@router.post("/auth/otp/request")
-def otp_request(data: OTPRequest, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == data.email.lower()).first()
-    if not user or user.status != "ACTIVE":
-        # No revelar si el correo existe en despliegues públicos.
-        return {"message": "If the account is eligible, an OTP was generated."}
-    code = generate_otp()
-    ok, reason = save_otp(data.email, code)
-    if not ok:
-        raise HTTPException(429, reason)
-    send_otp(data.email, code)
-    body = {"message": "OTP generated", "ttl_seconds": settings.OTP_TTL_SECONDS}
-    if settings.ENV.lower() in {"local", "test", "development"} and settings.OTP_DELIVERY_MODE == "console":
-        body["demo_code"] = code
-    return body
+class RoleChange(BaseModel):
+    role: Literal["ADMIN", "OPERATOR", "MAINTENANCE", "VIEWER"]
+
+@router.patch("/users/{user_id}/role")
+def change_role(user_id: int, data: RoleChange, background_tasks: BackgroundTasks, user=Depends(require_roles("ADMIN")), db: Session=Depends(get_db)):
+    if user_id == user.id:
+        raise HTTPException(403, "No puedes cambiar tu propio rol")
+    target = db.query(User).filter_by(id=user_id).with_for_update().first()
+    if not target:
+        raise HTTPException(404, "Usuario no encontrado")
+    old = target.role.name
+    if old == data.role:
+        return {"id":target.id,"role":old}
+    role = db.query(Role).filter_by(name=data.role).one()
+    target.role_id = role.id
+    db.add(Audit(user_id=user.id,action="CHANGE_ROLE",resource=f"user:{target.id}",result="SUCCESS"))
+    db.commit()
+    background_tasks.add_task(send_notification,target.email,"Tu rol en SkySense ha cambiado",f"Tu perfil cambió de {old} a {data.role}. Si no reconoces el cambio, contacta al administrador.")
+    return {"id":target.id,"role":data.role}
 
 
-@router.post("/auth/otp/verify", response_model=TokenResponse)
-def otp_verify(data: OTPVerify, response: Response, db: Session = Depends(get_db)):
-    ok, reason = verify_otp(data.email, data.code)
-    if not ok:
-        raise HTTPException(400, reason)
-    user = db.query(User).filter(User.email == data.email.lower()).first()
-    if not user or user.status != "ACTIVE":
-        raise HTTPException(401, "User unavailable")
-    set_refresh_cookie(response, user)
-    return token_response(user)
+@router.post('/auth/otp/request')
+@router.post('/auth/otp/verify')
+def legacy_otp_disabled():
+    raise HTTPException(410,'Utiliza la autenticación MFA de SkySense')
 
 
 @router.get("/stations")
@@ -200,6 +252,29 @@ def stations(user=Depends(current_user), db: Session = Depends(get_db)):
         }
         for s in db.query(Station).all()
     ]
+
+
+class StationCreate(BaseModel):
+    station_code: str
+    name: str
+
+
+@router.post("/stations", status_code=201)
+def create_station(data: StationCreate, request: Request, user=Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+    import re
+    code = data.station_code.strip().upper()
+    name = data.name.strip()
+    if not re.fullmatch(r"SKY-[A-Z0-9][A-Z0-9-]{0,45}", code) or not 1 <= len(name) <= 120:
+        raise HTTPException(422, "Código SKY- válido y nombre obligatorio (máximo 120 caracteres)")
+    station = Station(station_code=code, name=name, status="OFFLINE")
+    db.add(station)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "El código de estación ya existe")
+    audit(db, user.id, "CREATE_STATION", f"station:{code}", "SUCCESS", client_ip(request))
+    return {"id": station.id, "station_code": code, "name": name, "status": station.status}
 
 
 @router.get("/stations/{station_code}/latest")
@@ -327,6 +402,9 @@ def ingest_telemetry(data: TelemetryIn, _=Depends(require_ingest_key), db: Sessi
     except IntegrityError:
         db.rollback()
         return {"status": "duplicate"}
+    s.status = "ONLINE"
+    if data.gps_fix and data.latitude is not None and data.longitude is not None:
+        s.latitude, s.longitude = data.latitude, data.longitude
     evaluate_rules(
         db,
         s.id,

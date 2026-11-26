@@ -1,0 +1,26 @@
+# Servicio systemd para que SkyNode arranque solo al encender la Raspberry.
+# Si tu usuario no es "pi", cambia User y las rutas /home/pi/...
+#
+# Instalar:
+#   sudo cp skynode.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now skynode
+# Ver el registro:
+#   journalctl -u skynode -f
+
+[Unit]
+Description=SkyNode - estacion meteorologica (sensores -> MQTT)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/skynode
+EnvironmentFile=/home/pi/skynode/skynode.env
+ExecStart=/home/pi/skynode/.venv/bin/python /home/pi/skynode/skynode_rpi.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

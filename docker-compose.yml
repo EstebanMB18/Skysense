@@ -38,6 +38,7 @@ services:
       - /bin/sh
       - -ec
       - |
+        rm -f /mosquitto/data/password_file
         mosquitto_passwd -b -c /mosquitto/data/password_file "$${MQTT_USERNAME}" "$${MQTT_PASSWORD}"
         chown mosquitto:mosquitto /mosquitto/data/password_file
         chmod 600 /mosquitto/data/password_file
@@ -74,10 +75,14 @@ services:
       OTP_MAX_ATTEMPTS: ${OTP_MAX_ATTEMPTS:-5}
       OTP_COOLDOWN_SECONDS: ${OTP_COOLDOWN_SECONDS:-60}
       OTP_DELIVERY_MODE: ${OTP_DELIVERY_MODE:-console}
+      NOTIFICATION_MODE: ${NOTIFICATION_MODE:-disabled}
       AWS_REGION: ${AWS_REGION:-us-east-1}
       SES_FROM_EMAIL: ${SES_FROM_EMAIL:-no-reply@example.com}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
-      SEED_DEMO_USERS: ${SEED_DEMO_USERS:-true}
+      REGISTRATION_CODE: ${REGISTRATION_CODE:-}
+      SEED_DEMO_USERS: ${SEED_DEMO_USERS:-false}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     expose:
       - "8000"
     depends_on:
@@ -118,7 +123,7 @@ services:
         VITE_API_URL: /api/v1
     restart: unless-stopped
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     depends_on:
       backend:
         condition: service_healthy

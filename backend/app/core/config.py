@@ -27,11 +27,13 @@ class Settings(BaseSettings):
     INGEST_API_KEY: str = "change-ingest-api-key"
 
     OTP_DELIVERY_MODE: str = "console"  # console | ses
+    NOTIFICATION_MODE: str = "disabled"
     AWS_REGION: str = "us-east-1"
     SES_FROM_EMAIL: str = "no-reply@example.com"
 
     CORS_ORIGINS: str = "http://localhost:5173,http://localhost:8080"
     SEED_DEMO_USERS: bool = True
+    REGISTRATION_CODE: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
