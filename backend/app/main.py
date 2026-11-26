@@ -18,6 +18,9 @@ def validate_security_config() -> None:
             "INGEST_API_KEY": settings.INGEST_API_KEY in {"change-ingest-api-key", "demo-ingest-key"} or len(settings.INGEST_API_KEY) < 24,
             "MQTT_PASSWORD": settings.MQTT_PASSWORD in {"change-mqtt-password", "skynode"} or len(settings.MQTT_PASSWORD) < 12,
         }
+        insecure['SEED_DEMO_USERS'] = settings.SEED_DEMO_USERS
+        insecure['COOKIE_SECURE'] = not settings.COOKIE_SECURE
+        insecure['REGISTRATION_CODE'] = bool(settings.REGISTRATION_CODE and (len(settings.REGISTRATION_CODE)<24 or settings.REGISTRATION_CODE.startswith('CHANGE_ME')))
         bad = [k for k, v in insecure.items() if v]
         if bad:
             raise RuntimeError(f"Unsafe production configuration: {', '.join(bad)}")
@@ -29,9 +32,8 @@ def validate_security_config() -> None:
 async def lifespan(app: FastAPI):
     validate_security_config()
     Base.metadata.create_all(bind=engine)
-    if settings.SEED_DEMO_USERS:
-        with SessionLocal() as db:
-            seed(db)
+    with SessionLocal() as db:
+        seed(db)
     yield
 
 

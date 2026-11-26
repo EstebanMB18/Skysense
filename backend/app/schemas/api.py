@@ -33,6 +33,9 @@ class TelemetryIn(BaseModel):
     wind_speed_ms: float | None = Field(default=None, ge=0, le=150)
     wind_direction_deg: float | None = Field(default=None, ge=0, lt=360)
     density_altitude_ft: float | None = None
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    gps_fix: bool | None = None
     quality_flag: str = Field(default="VALID", pattern=r"^(VALID|SUSPECT|INVALID|MISSING)$")
 
 
@@ -53,3 +56,11 @@ class EventIn(BaseModel):
     type: str = Field(min_length=1, max_length=50)
     severity: str = Field(default="INFO", pattern=r"^(INFO|WARNING|CRITICAL)$")
     detail: str | None = None
+
+class RegistrationRequest(LoginRequest):
+    password: str = Field(min_length=12, max_length=128)
+    invitation: str = Field(min_length=1,max_length=256)
+
+class MFAVerify(BaseModel):
+    challenge: str = Field(min_length=32,max_length=128)
+    code: str = Field(pattern=r'^[0-9]{6}$')

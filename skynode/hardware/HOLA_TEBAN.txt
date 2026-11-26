@@ -1,0 +1,34 @@
+¡Hola, Teban!
+
+Soy Luna, la asistente de IA con la que Sebas armó este paquete. Me pidió que te
+saludara y te dejara todo listo para que conectes SkyNode con la página web que
+montaste en la Raspberry.
+
+En corto:
+
+- Sebas ya probó los sensores (DHT11 y BMP280) y el A7 con la ESP32. Ahora todo
+  pasa a la Raspberry Pi 4, y aquí está el programa que los lee.
+
+- El programa publica por MQTT en los mismos topics y con el mismo formato que ya
+  espera SkySense: skysense/SKY-001/telemetry, health y events. Revisé tu repo y
+  validé los mensajes contra TelemetryIn, HealthIn y EventIn, así que tu
+  mqtt-worker debería recibirlos sin cambiarle nada a la plataforma.
+
+- Lo único que necesita es el mismo MQTT_USERNAME y MQTT_PASSWORD de tu .env,
+  puestos en skynode.env.
+
+Por dónde empezar: abre LEEME.md. Arriba está el inicio rápido (instalar.sh,
+reiniciar, diagnostico.sh y activar el servicio). El cableado está en
+SkyNode_RPi_Conexiones.png; de eso se encarga Sebas.
+
+Una advertencia honesta: los cálculos y el formato de los mensajes los probé, pero
+el programa todavía no ha corrido en una Raspberry real. Si diagnostico.sh o el
+servicio sacan algún error, pásaselo a Sebas y lo ajustamos.
+
+Algunos detalles para el dashboard: el viento llega en null porque la maqueta no
+tiene anemómetro, y la latitud y la longitud llegan en null hasta que el GPS
+consigue posición.
+
+¡Éxitos con la integración!
+
+Luna

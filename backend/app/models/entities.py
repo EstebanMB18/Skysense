@@ -101,3 +101,9 @@ class Audit(Base):
     resource: Mapped[str] = mapped_column(String(120), nullable=False)
     ip: Mapped[str | None] = mapped_column(String(64))
     result: Mapped[str] = mapped_column(String(40), nullable=False)
+
+class UserMFA(Base):
+    __tablename__ = 'user_mfa'
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id'), primary_key=True)
+    secret: Mapped[str] = mapped_column(Text, nullable=False)
+    last_step: Mapped[int] = mapped_column(Integer, nullable=False, default=-1)
