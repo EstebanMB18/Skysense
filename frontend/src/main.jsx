@@ -157,7 +157,7 @@ function App(){
       {page==='Históricos'&&<HistoryPage history={history} station={selected}/>} 
       {page==='Alertas'&&<AlertsPage alerts={alerts} role={me.role} onClose={async id=>{await request(`/alerts/${id}`,{method:'PATCH'});refreshAll(selected)}}/>}
       {page==='Health'&&<HealthPage health={health} systemHealth={systemHealth} station={selected}/>} 
-      {page==='Administración'&&me.role==='ADMIN'&&<AdminPage users={users} me={me} onRole={async(id,role)=>{await request(`/users/${id}/role`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({role})});setUsers(await request("/users"));}}/>} 
+      {page==='Administración'&&me.role==='ADMIN'&&<AdminPage users={users} me={me} onRole={async(id,role)=>{await request(`/users/${id}/role`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({role})});setUsers(await request("/users"));}} onDelete={async(id)=>{await request(`/users/${id}`,{method:"DELETE"});setUsers(old=>old.filter(u=>u.id!==id));}}/>} 
     </main>
   </div>
 }
@@ -221,11 +221,15 @@ function HistoryPage({history,station}){const chart=[...history].map(x=>({...x,l
 function AlertsPage({alerts,role,onClose}){return <Page title="Alertas" subtitle="Seguimiento de condiciones fuera de umbral"><div className="panel dataTable"><table><thead><tr><th>Estación</th><th>Regla</th><th>Severidad</th><th>Valor</th><th>Inicio</th><th>Estado</th><th></th></tr></thead><tbody>{alerts.map(a=><tr key={a.id}><td><b>{a.station}</b></td><td>{a.rule}</td><td><span className={`severity ${a.severity?.toLowerCase()}`}>{a.severity}</span></td><td>{a.value}</td><td>{formatDate(a.started_at)}</td><td>{a.status}</td><td>{a.status==='ACTIVE'&&['ADMIN','OPERATOR'].includes(role)&&<button className="smallBtn" onClick={()=>onClose(a.id)}>Cerrar</button>}</td></tr>)}</tbody></table>{!alerts.length&&<Empty text="No hay alertas"/>}</div></Page>}
 function HealthPage({health,systemHealth,station}){return <Page title="Health" subtitle={`Estado técnico de ${station}`}><section className="kpis"><Kpi icon={Server} tone="green" title="API" value={systemHealth?.status==='ok'?'Operativa':'Sin respuesta'} note="health check"/><Kpi icon={Database} tone="blue" title="Firmware" value={health?.firmware||'-'} note="versión del SkyNode"/><Kpi icon={Activity} tone="cyan" title="Batería" value={health?.battery_pct!=null?`${health.battery_pct}%`:'-'} note="último reporte"/><Kpi icon={Radio} tone="purple" title="RSSI" value={health?.rssi_dbm!=null?`${health.rssi_dbm} dBm`:'-'} note="nivel de señal"/></section><div className="panel healthDetail"><h3>Detalle de salud</h3><div className="healthCards"><HealthDetail icon={Clock3} title="Uptime" value={health?.uptime_s!=null?formatDuration(health.uptime_s):'Sin dato'}/><HealthDetail icon={Activity} title="Memoria" value={health?.memory_pct!=null?`${health.memory_pct}%`:'Sin dato'}/><HealthDetail icon={RefreshCw} title="Reinicios" value={health?.reboots??'Sin dato'}/><HealthDetail icon={Clock3} title="Último health" value={health?.timestamp_utc?formatDate(health.timestamp_utc):'Sin dato'}/></div></div></Page>}
 function HealthDetail({icon:Icon,title,value}){return <div><Icon/><span>{title}</span><b>{value}</b></div>}
-function AdminPage({users,me,onRole}) {
+function AdminPage({users,me,onRole,onDelete}) {
   const [busy,setBusy]=useState(null); const [notice,setNotice]=useState("");
   async function change(u,role){
     if(role===u.role||!window.confirm(`¿Cambiar el rol de ${u.email} a ${ROLE_LABELS[role]}?`))return;
     setBusy(u.id);setNotice("");try{await onRole(u.id,role);setNotice("Rol actualizado.")}catch(e){setNotice(e.message)}finally{setBusy(null)}
+  }
+  async function remove(u){
+    if(busy!==null||!window.confirm(`¿Eliminar la cuenta de ${u.email}? Perderá el acceso. Esta acción no se puede revertir desde el panel.`))return;
+    setBusy(u.id);setNotice("");try{await onDelete(u.id);setNotice("Usuario eliminado.")}catch(e){setNotice(e.message)}finally{setBusy(null)}
   }
   return <Page title="Administración" subtitle="Usuarios y roles de acceso">
     <div className="adminCards adminModern"><div className="panel"><div className="panelHeading"><div><h3><Users size={20}/> Usuarios registrados</h3><span>Gestiona los permisos de acceso</span></div></div>
@@ -233,6 +237,7 @@ function AdminPage({users,me,onRole}) {
       <div className="userGrid">{users.map(u=><div className="adminUser" key={u.id}>
         <div className="adminIdentity"><div className="adminAvatar"><UserCircle size={26}/></div><div className="adminIdentityText"><b>{u.email}</b><div className="adminBadges"><span className={'adminRole role-'+u.role}>{ROLE_LABELS[u.role]||u.role}</span><span className={'adminState '+(u.status==='ACTIVE'?'isActive':'')}>{u.status==='ACTIVE'?'Activo':u.status}</span></div></div></div>
         {u.id!==me.id?<label className="adminRoleField"><span>Cambiar rol</span><span className="adminSelectWrap"><select aria-label={`Rol de ${u.email}`} disabled={busy!==null} value={u.role} onChange={e=>change(u,e.target.value)}>{Object.entries(ROLE_LABELS).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select><ChevronDown size={16}/></span></label>:<span className="adminSelf"><ShieldCheck size={16}/> Tu cuenta</span>}
+        {u.id!==me.id&&<button type="button" className="adminDeleteBtn" disabled={busy!==null} onClick={()=>remove(u)}>Eliminar usuario</button>}
       </div>)}</div></div><div className="panel rolesPanel"><h3><ShieldCheck size={20}/> Matriz de acceso</h3><RoleLine role="Administrador" items="Todos los módulos, usuarios, reglas y configuración"/><RoleLine role="Operador" items="Resumen, estaciones, históricos y alertas"/><RoleLine role="Mantenimiento" items="Resumen, estaciones y health"/><RoleLine role="Consulta" items="Resumen, estaciones e históricos"/></div></div></Page>
 }
 function RoleLine({role,items}){return <div className="roleLine"><b>{role}</b><span>{items}</span></div>}
