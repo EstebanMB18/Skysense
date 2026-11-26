@@ -36,6 +36,7 @@ def _encode_token(user_id: int, role: str, token_type: str, ttl: timedelta, jti:
         "sub": str(user_id),
         "role": role,
         "type": token_type,
+        "mfa": True,
         "iat": now,
         "exp": now + ttl,
         "jti": jti or str(uuid.uuid4()),
@@ -55,6 +56,8 @@ def create_refresh_token(user_id: int, role: str) -> tuple[str, str]:
 
 def decode_token(token: str, expected_type: str | None = None) -> dict:
     payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+    if expected_type in {"access", "refresh"} and payload.get("mfa") is not True:
+        raise jwt.InvalidTokenError("MFA required")
     if expected_type and payload.get("type") != expected_type:
         raise jwt.InvalidTokenError("Invalid token type")
     return payload
